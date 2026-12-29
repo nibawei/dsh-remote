@@ -6,8 +6,8 @@
 #
 # Blocked until the repository is one day old (hard requirement).
 
-url: https://github.com/Guuu16/dsh-remote
-name: Guuu16/dsh-remote
+url: https://github.com/nibawei/dsh-remote
+name: nibawei/dsh-remote
 category: remote
 description:
   en: 'Reach this machine from a phone: a LAN listener proxies the existing web GUI behind an access key, the relay is configured inside dsh (SSH reverse tunnel or a zero-config Cloudflare tunnel), every address has a QR code beside it, and PWA metadata makes add-to-home-screen a full-screen app. Also registers directories that have session history but no workspace entry — the reason a project can be missing from the sidebar while its transcripts exist.'
