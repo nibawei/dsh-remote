@@ -1,0 +1,18 @@
+# Local development only — `wrangler dev` reads this file.
+#
+# Production values are secrets, not vars: a `vars` entry is readable in the
+# dashboard and in wrangler.jsonc. Set them with:
+#
+#   wrangler secret put PASSWORD_SHA512
+#   wrangler secret put REGISTER_SECRET
+#
+# ACCOUNT_NAME is not needed here: it comes from `vars` in wrangler.jsonc.
+
+# Lowercase hex SHA-512 of the login password. Never commit the real digest:
+# it is password-equivalent, and anyone holding it can mount an offline attack
+# or replay it against this Worker.
+PASSWORD_SHA512="<128 hex characters>"
+
+# Shared secret the gateway presents to POST /__register. Generate one with:
+#   node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+REGISTER_SECRET="replace-me"

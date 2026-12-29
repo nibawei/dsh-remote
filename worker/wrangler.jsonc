@@ -1,0 +1,60 @@
+/**
+ * The edge half of dsh-remote.
+ *
+ * `compatibility_date` is deliberately current: as of 2026-08-04 the Node.js
+ * compatibility flags are enabled by default, so listing `nodejs_compat` here
+ * would be redundant, and an old date would pin the Worker to pre-2026 WebSocket
+ * close/binary semantics for no reason.
+ *
+ * There is no KV namespace. Sessions are signed cookies and the gateway's
+ * address is not stored anywhere — it is simply the object holding an open
+ * socket. That is what keeps the hot path at zero storage operations.
+ *
+ * Secrets (`PASSWORD_SHA512`, `REGISTER_SECRET`) are declared as required so a
+ * deploy that would ship a Worker nobody can sign in to fails up front instead
+ * of at the first login. Set them with `wrangler secret put`.
+ */
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "dsh-remote",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-10-16",
+	"observability": {
+		"enabled": true
+	},
+	"routes": [
+		{
+			// workers.dev is unreachable on some networks (mainland China among
+			// them), so the address that actually gets handed out is a custom
+			// domain on a zone this account already controls. With
+			// `custom_domain: true` Wrangler creates the DNS record itself and
+			// issues the certificate — nothing to add by hand.
+			"pattern": "dsh.niweizhuan.cloudns.be",
+			"custom_domain": true
+		}
+	],
+	"vars": {
+		// The single account. Not secret: it is also the label on the form.
+		"ACCOUNT_NAME": "dsh"
+	},
+	"secrets": {
+		"required": ["PASSWORD_SHA512", "REGISTER_SECRET"]
+	},
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "LINK",
+				"class_name": "GatewayLink"
+			}
+		]
+	},
+	"migrations": [
+		{
+			// `new_sqlite_classes` is mandatory: the Workers Free plan cannot
+			// create or access key-value-backed Durable Objects, and a namespace
+			// cannot be migrated to SQLite later without deleting it first.
+			"tag": "v1",
+			"new_sqlite_classes": ["GatewayLink"]
+		}
+	]
+}

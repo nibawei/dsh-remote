@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+# Real credentials: the SHA-512 digest is password-equivalent and the register
+# secret authenticates the gateway's origin report.
+.secrets.production
+.register-secret.tmp

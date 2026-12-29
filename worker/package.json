@@ -1,0 +1,22 @@
+{
+	"name": "dsh-remote-worker",
+	"version": "1.0.0",
+	"private": true,
+	"type": "module",
+	"description": "The Cloudflare Worker and relay Durable Object that make a dsh-remote gateway reachable without any inbound tunnel.",
+	"scripts": {
+		"dev": "wrangler dev",
+		"deploy": "wrangler deploy",
+		"typecheck": "tsc --noEmit",
+		"sync:theme": "node scripts/sync-theme.mjs",
+		"test:status": "node test/status.mjs",
+		"test:theme": "node test/theme.mjs",
+		"smoke": "node test/smoke.mjs",
+		"e2e": "node test/e2e-live.mjs"
+	},
+	"devDependencies": {
+		"@cloudflare/workers-types": "^5.20261006.1",
+		"typescript": "^5.6.0",
+		"wrangler": "^4.127.0"
+	}
+}
