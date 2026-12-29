@@ -1,6 +1,6 @@
 {
-  "dsh-remote": {
-    "title": "dsh remote 远程访问",
-    "description": "从任何地方访问这台机器的 dsh：在这里配置一台中继服务器，用访问密钥把入口看住，并给现有 GUI 套一层手机外壳。"
+  "meta": {
+    "title": "远程访问",
+    "description": "从任何地方访问这台机器的 dsh：中继隧道加上一个 Cloudflare Worker 登录入口，用用户名和密码看住，并给现有 GUI 套一层手机外壳。"
   }
 }

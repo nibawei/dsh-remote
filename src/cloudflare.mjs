@@ -16,6 +16,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, wr
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
+import { createBackoff, NUDGE_MS } from "./backoff.mjs";
 
 /** Where a downloaded cloudflared is cached. */
 export function cloudflaredHome() {
@@ -92,22 +93,26 @@ export async function ensureCloudflared(onProgress = () => {}) {
  *   onStatus?: (event: {kind: string, detail?: string}) => void,
  *   retryMs?: number,
  * }} options
- * @returns {{stop: () => void}}
+ * @returns {{stop: () => void, nudge: () => boolean}}
  */
 export function startQuickTunnel(options) {
   const { localPort } = options;
   const binary = options.binary ?? findCloudflared();
   if (binary === undefined) throw new Error("cloudflared is not available; run ensureCloudflared() first");
 
-  const retryMs = options.retryMs ?? 5000;
+  const backoff = createBackoff({ base: options.retryMs ?? 5000, cap: options.maxRetryMs });
+  const nudgeMs = options.nudgeMs ?? NUDGE_MS;
   const args = ["tunnel", "--url", `http://127.0.0.1:${localPort}`, "--no-autoupdate"];
   let child;
   let stopped = false;
   let timer;
   let lastUrl;
+  let lastAttempt = 0;
 
   const launch = () => {
     if (stopped) return;
+    if (child !== undefined) return;
+    lastAttempt = Date.now();
     child = spawn(binary, args, { stdio: ["ignore", "ignore", "pipe"] });
     options.onStatus?.({ kind: "dialing", detail: "requesting a trycloudflare hostname" });
 
@@ -118,6 +123,8 @@ export function startQuickTunnel(options) {
       const match = buffer.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/iu);
       if (match !== null && match[0] !== lastUrl) {
         lastUrl = match[0];
+        // A hostname means the edge answered: the schedule starts over.
+        backoff.reset();
         options.onUrl?.(match[0]);
       }
       const tail = String(chunk).trim();
@@ -128,8 +135,9 @@ export function startQuickTunnel(options) {
     child.on("exit", (code) => {
       child = undefined;
       if (stopped) return;
+      const { delay } = backoff.next();
       options.onStatus?.({ kind: "dropped", detail: `cloudflared exited (code ${code ?? "null"})` });
-      timer = setTimeout(launch, retryMs);
+      timer = setTimeout(launch, delay);
       timer.unref?.();
     });
   };
@@ -137,6 +145,22 @@ export function startQuickTunnel(options) {
   launch();
 
   return {
+    /**
+     * Redial now because someone is waiting — see the same method on the link.
+     *
+     * @returns {boolean} whether a dial was started.
+     */
+    nudge() {
+      if (stopped || child !== undefined) return false;
+      if (Date.now() - lastAttempt < nudgeMs) return false;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      backoff.reset();
+      launch();
+      return true;
+    },
     stop() {
       stopped = true;
       if (timer !== undefined) clearTimeout(timer);

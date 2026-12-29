@@ -22,6 +22,7 @@ import { dirname, join } from "node:path";
 
 import {
   authorize,
+  clearRemoteCookie,
   configPath,
   loadConfig,
   mintRemoteCookie,
@@ -31,6 +32,7 @@ import {
 } from "../src/config.mjs";
 import { lanAddresses, readAuthSecret, resolveDshWeb, signSessionCookie } from "../src/dsh.mjs";
 import { createProxy } from "../src/proxy.mjs";
+import { remoteStatus } from "../src/status.mjs";
 import { parseTunnelSpec, startTunnel } from "../src/tunnel.mjs";
 import { ensureCloudflared, startQuickTunnel } from "../src/cloudflare.mjs";
 import { injectMobileShell } from "../src/inject.mjs";
@@ -43,6 +45,7 @@ import {
   renderLinkDone,
   renderProject,
   renderSession,
+  renderSignOut,
   renderUnlock,
 } from "../src/ui.mjs";
 
@@ -53,6 +56,7 @@ const VERSION = "0.1.0";
 /** Static files this gateway serves itself, with their content types. */
 const ASSET_TYPES = {
   "remote.css": "text/css; charset=utf-8",
+  "remote-theme.css": "text/css; charset=utf-8",
   "remote.js": "text/javascript; charset=utf-8",
   "remote.svg": "image/svg+xml",
   "remote.webmanifest": "application/manifest+json",
@@ -230,6 +234,44 @@ async function main() {
 
       if (path === "/healthz") {
         text(response, 200, JSON.stringify({ ok: true, version: VERSION, dsh: dsh.authority }), "application/json");
+        return;
+      }
+
+      /*
+       * The status ball the injected mobile shell mounts. This gateway stands
+       * alone — no Worker, no relay — so there is no link to report and the
+       * answer is simply how this device got in and how to leave.
+       *
+       * Signing out answers the same `/__logout` the Worker owns, so the ball
+       * does not have to know which of the two is in front of it.
+       */
+      if (path === "/remote/api/status") {
+        text(
+          response,
+          200,
+          JSON.stringify(remoteStatus({
+            request,
+            store: config,
+            runtime: {},
+            via: decision.via,
+            expiresAt: decision.expiresAt,
+          })),
+          "application/json",
+        );
+        return;
+      }
+      if (path === "/remote/logout" || path === "/__logout") {
+        if (request.method === "POST") {
+          response.writeHead(303, {
+            location: "/",
+            "set-cookie": clearRemoteCookie(),
+            "cache-control": "no-store",
+            "referrer-policy": "no-referrer",
+          });
+          response.end();
+          return;
+        }
+        html(response, 200, renderSignOut({ days: config.cookieDays, action: path }));
         return;
       }
 

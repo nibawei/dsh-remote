@@ -1,6 +1,6 @@
 {
-  "dsh-remote": {
-    "title": "dsh remote",
-    "description": "Reach this machine's DeepSeek Harness from anywhere: a relay you configure here, an access key that gates it, and a mobile shell for the existing GUI."
+  "meta": {
+    "title": "Remote access",
+    "description": "Reach this machine's DeepSeek Harness from anywhere: a relay tunnel fronted by a Cloudflare Worker login, plus a mobile shell for the existing GUI."
   }
 }

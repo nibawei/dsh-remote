@@ -13,6 +13,9 @@
 
 import { readFileSync } from "node:fs";
 
+/** Where the host serves the prompt script (see `PROMPT_ROUTE` in index.js). */
+const PROMPT_PATH = "/remote/pair-prompt.js";
+
 function asset(name) {
   try {
     return readFileSync(new URL(`../public/${name}`, import.meta.url), "utf8");
@@ -48,7 +51,14 @@ const HEAD_SNIPPET =
   `<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">` +
   (MOBILE_CSS === "" ? "" : `<style data-dsh-remote="mobile">${MOBILE_CSS}</style>`);
 
-const BODY_SNIPPET = MOBILE_JS === "" ? "" : `<script data-dsh-remote="mobile">${MOBILE_JS}</script>`;
+const BODY_SNIPPET =
+  (MOBILE_JS === "" ? "" : `<script data-dsh-remote="mobile">${MOBILE_JS}</script>`) +
+  // The pairing prompt is a file of its own because the plugin's client bundle
+  // loads the very same URL when it applies. Two tracks for one script: the
+  // prompt then still runs in a window whose document was fetched before this
+  // tap was registered — which is what happens at boot, and is why the prompt
+  // never appeared. The script latches itself, so loading it twice is a no-op.
+  `<script data-dsh-remote="pair" id="dshr-pair-prompt" src="${PROMPT_PATH}" defer></script>`;
 
 /**
  * Insert the mobile shell into one HTML document.

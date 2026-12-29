@@ -6,7 +6,10 @@
  * What the GUI genuinely lacks on a phone is safe-area awareness and
  * finger-sized hit targets.
  *
- * Width-gated, so a desktop browser at the same gateway is untouched.
+ * Width-gated, so a desktop browser at the same gateway is untouched. The status
+ * ball is the exception: it is not a layout change, it floats, and someone who
+ * opened the GUI at a tunnel URL on a laptop needs the same two answers a phone
+ * does.
  */
 
 @media (max-width: 860px) {
@@ -24,8 +27,19 @@
   }
 }
 
-/* A 36px control is a miss on a phone; give the icon rail room without moving it. */
-button[aria-label] {
+/* A 36px control is a miss on a phone; give the icon rail room without moving it.
+ *
+ * `:not(.dshrb-ball)` is load-bearing, not tidiness. The status ball is itself a
+ * `button` with an `aria-label`, and this selector outranks `.dshrb-ball`
+ * (0,1,1 against 0,1,0) — so without the exclusion it overrode the ball's
+ * `touch-action: none` with `manipulation`. That is the bug this rule caused: a
+ * finger drag on the ball became a page pan, the browser sent `pointercancel`
+ * after the first `pointermove`, and the ball could not be moved by touch —
+ * while a mouse, which ignores touch-action, still dragged it.
+ *
+ * `test/run.mjs` now fails if any rule that can match the ball declares a
+ * `touch-action` other than `none`. */
+button[aria-label]:not(.dshrb-ball) {
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
 }
@@ -40,8 +54,202 @@ button[aria-label] {
    *
    * Height has no such constraint — the rail buttons are already full-width of
    * their lane — so this keeps the finger-sized target where it matters.
+   *
+   * The ball is excluded here for the same reason as above: it is 46px tall in
+   * its own rule, and this selector would otherwise be the one describing it.
    */
-  button[aria-label] {
+  button[aria-label]:not(.dshrb-ball) {
     min-height: 44px;
+  }
+}
+
+/* ── the status ball ────────────────────────────────────────────────────────
+ *
+ * One floating control on any page reached over the public listener, opening a
+ * sheet with the link state and a way to sign out. Nothing here participates in
+ * the GUI's layout: it is all `position: fixed`, so a wrong z-index is the only
+ * way it can break anything.
+ *
+ * The class prefix is `dshrb-`, not `dshr-`. This stylesheet is injected into
+ * the GUI document, and the plugin's own client bundle styles its settings page
+ * in that same document with `dshr-row`, `dshr-k`, `dshr-v` and friends — a
+ * shared prefix would have the two restyling each other's markup.
+ *
+ * The default corner is bottom-right, which is where the composer puts its send
+ * button — so the ball is draggable and remembers where it was put. That is why
+ * `touch-action: none` is on it: a drag must not scroll the transcript. It also
+ * has to *win*: see the `:not(.dshrb-ball)` exclusion on the generic
+ * `button[aria-label]` rule above, which once overrode it and made the ball
+ * undraggable by finger.
+ */
+
+.dshrb-ball {
+  position: fixed;
+  right: calc(12px + env(safe-area-inset-right, 0px));
+  /* Clear of the composer, not sitting on its send button. The default corner is
+   * the one place where a floating control collides with something that matters,
+   * so it starts above it; dragging wins over any guess made here. */
+  bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+  width: 46px;
+  height: 46px;
+  min-height: 46px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 50%;
+  background: rgba(28, 35, 51, 0.92);
+  color: #e8ecf5;
+  font: 600 11px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  letter-spacing: 0.02em;
+  cursor: grab;
+  z-index: 2147483000;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+  touch-action: none;
+  user-select: none;
+  opacity: 0.92;
+  transition: transform 0.12s ease, opacity 0.2s ease;
+}
+
+.dshrb-ball:active {
+  transform: scale(0.94);
+}
+
+.dshrb-ball[data-dragging="1"] {
+  cursor: grabbing;
+  opacity: 1;
+  transform: scale(1.06);
+  transition: none;
+}
+
+/* The dot is the whole point of a status light: readable without opening
+ * anything. Grey until the first check, green/amber/red afterwards. */
+.dshrb-ball-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #8b95a7;
+  box-shadow: 0 0 0 2px rgba(20, 25, 36, 0.9);
+}
+
+.dshrb-ball[data-state="ok"] .dshrb-ball-dot { background: #37d67a; }
+.dshrb-ball[data-state="warn"] .dshrb-ball-dot { background: #e2b24a; }
+.dshrb-ball[data-state="bad"] .dshrb-ball-dot { background: #ff6b6b; }
+
+.dshrb-shade {
+  position: fixed;
+  inset: 0;
+  z-index: 2147482999;
+  background: rgba(0, 0, 0, 0.32);
+}
+
+.dshrb-shade[hidden] {
+  display: none;
+}
+
+/* A bottom sheet, not a popover anchored to the ball: the ball can be anywhere
+ * on screen after a drag, and a sheet pinned to the phone's thumb edge is the
+ * one position that never needs overflow arithmetic. */
+.dshrb-sheet {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  margin: 0 auto;
+  width: min(340px, calc(100vw - 24px));
+  padding: 14px 14px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 16px;
+  background: rgba(20, 25, 36, 0.98);
+  color: #e8ecf5;
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+  /* A level above the ball: the sheet's bottom edge and the ball's default
+   * corner are the same place, and the ball would otherwise sit on top of the
+   * 退出登录 button. Whichever is open wins; the ball reappears on close. */
+  z-index: 2147483001;
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.45);
+}
+
+.dshrb-sheet[hidden] {
+  display: none;
+}
+
+.dshrb-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+}
+
+.dshrb-k {
+  flex: none;
+  color: #8b95a7;
+  font-size: 12px;
+}
+
+.dshrb-v {
+  font-weight: 600;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.dshrb-hint {
+  margin-top: 8px;
+  color: #8b95a7;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.dshrb-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.dshrb-actions button {
+  flex: 1;
+  height: 40px;
+  font: inherit;
+  font-weight: 600;
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.dshrb-ghost {
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: transparent;
+  color: #e8ecf5;
+}
+
+.dshrb-signout {
+  border: 1px solid #3f63f5;
+  background: #3f63f5;
+  color: #ffffff;
+}
+
+.dshrb-signout:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+@media (pointer: coarse) {
+  .dshrb-ball {
+    width: 48px;
+    height: 48px;
+    min-height: 48px;
+  }
+
+  .dshrb-actions button {
+    height: 44px;
   }
 }

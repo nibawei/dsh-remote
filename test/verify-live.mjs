@@ -72,11 +72,39 @@ await probe('/remote-icon-180.png', { expect: 200, type: 'image/png' });
 await probe('/remote-icon-192.png', { expect: 200, type: 'image/png' });
 await probe('/remote-icon-512.png', { expect: 200, type: 'image/png' });
 await probe('/remote/api/sync', { method: 'POST', expect: 200, type: 'application/json' });
+// Newest routes in the plugin: they exist only if the process reloaded after the
+// pairing work, and they are what the prompt is made of.
+//
+// `?peek=1` on purpose. The real answer hands the dialog to the caller and marks
+// the instruction spent, so a probe that used it would make the very thing it
+// came to check disappear — that is how one debugging session ended with
+// "nothing happens" while the state said "everything is fine".
+await probe('/remote/api/pair-state?peek=1', { expect: 200, type: 'application/json' });
+await probe('/remote/pair-prompt.js', { expect: 200, type: 'text/javascript' });
+// The status ball: its JSON, and the page its button posts to (rendered on GET
+// so a phone with no dev tools can still sign out).
+await probe('/remote/api/status', { expect: 200, type: 'application/json' });
+await probe('/remote/logout', { expect: 200, type: 'text/html' });
 
 const index = checks.find((c) => c.name === 'GET /');
 const injected = index?.body ?? '';
 checks.push({ name: 'head injection is live', ok: injected.includes('rel="manifest"') && injected.includes('apple-touch-icon'), detail: injected.includes('data-dsh-remote="mobile"') ? 'marker present' : 'marker missing' });
 checks.push({ name: 'mobile script is the height-only revision', ok: injected.includes('dshrSized') && !injected.includes('minWidth = MIN_TARGET'), detail: injected.includes('dshpSized') ? 'still the dshp revision' : '' });
+// The document must ask for the prompt script. It is not inlined any more: the
+// client bundle loads the same URL, so a window that missed the tag still gets
+// the prompt, and a document that has it costs one uncached request.
+checks.push({
+  name: 'the document asks for the prompt script',
+  ok: injected.includes('/remote/pair-prompt.js'),
+  detail: injected.includes('/remote/pair-prompt.js') ? '' : 'no script tag for the prompt in the served document',
+});
+// The ball is inlined with the rest of the mobile shell, so its absence means
+// the running process predates this revision — not that a route is missing.
+checks.push({
+  name: 'the document carries the status ball',
+  ok: injected.includes('dshr-ball') && injected.includes('dshr-sheet'),
+  detail: injected.includes('dshr-ball') ? '' : 'no status ball in the injected script',
+});
 
 /** Parse a probe body without letting a failed probe crash the report. */
 function parsed(name) {
@@ -103,6 +131,36 @@ checks.push({
   name: 'LAN adapters are enumerated',
   ok: adapters.length > 0,
   detail: adapters.map((i) => i.name).join(',') || 'none',
+});
+
+const pairState = parsed('GET /remote/api/pair-state?peek=1');
+checks.push({
+  name: 'the pairing prompt can ask for its state',
+  ok: pairState !== null && typeof pairState.needed === 'boolean',
+  detail: pairState === null
+    ? 'no JSON answer'
+    : `needed=${pairState.needed} local=${pairState.local} paired=${pairState.paired}`,
+});
+// Two peeks must agree. If they do not, the peek is spending the prompt, and
+// the next real page load gets nothing. Retried like any other probe: this
+// gateway drops a connection now and then, and a check that cries wolf is worse
+// than no check.
+let secondPeek = null;
+for (let attempt = 0; attempt < 3 && secondPeek === null; attempt += 1) {
+  const again = await request('/remote/api/pair-state?peek=1');
+  if (again.error === undefined) {
+    try {
+      secondPeek = JSON.parse(again.body);
+    } catch {
+      secondPeek = null;
+    }
+  }
+  if (secondPeek === null) await new Promise((resolve) => setTimeout(resolve, 150));
+}
+checks.push({
+  name: 'asking twice does not spend the prompt',
+  ok: pairState !== null && secondPeek !== null && secondPeek.needed === pairState.needed,
+  detail: `${pairState?.needed} then ${secondPeek?.needed}`,
 });
 
 const wide = checks.filter((c) => c.name.length > 0);

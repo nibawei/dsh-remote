@@ -100,6 +100,19 @@ export function remoteCookieAttributes(days) {
   return `Max-Age=${days * 86_400}; Path=/; HttpOnly; SameSite=Lax`;
 }
 
+/**
+ * Expire the phone session cookie.
+ *
+ * The whole of signing out on a LAN or tunnel entry. The gateway cannot do this
+ * for a phone that came through the Cloudflare Worker — that request carries no
+ * gateway cookie at all, only the relay's stamped header — so the edge clears
+ * its own session instead. That is why both sides answer `/__logout`: the client
+ * posts to one path and never has to work out which gate is in front of it.
+ */
+export function clearRemoteCookie() {
+  return `${COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax`;
+}
+
 function cookieValue(header, name) {
   if (typeof header !== "string") return undefined;
   for (const segment of header.split(";")) {
@@ -119,7 +132,7 @@ function cookieValue(header, name) {
  * traffic would inherit the loopback exemption and the public URL would be
  * open to anyone who has it.
  */
-function isLocalAuthority(host) {
+export function isLocalAuthority(host) {
   if (typeof host !== "string" || host === "") return false;
   const name = host.replace(/^\[/u, "").split(/[:\]]/u)[0].toLowerCase();
   if (name === "localhost" || name === "127.0.0.1" || name === "::1") return true;
@@ -130,12 +143,29 @@ function isLocalAuthority(host) {
   return false;
 }
 
+/** Length-safe comparison of two secrets. */
+function equalsSecret(actual, expected) {
+  const a = Buffer.from(String(actual));
+  const b = Buffer.from(String(expected));
+  return a.byteLength === b.byteLength && timingSafeEqual(a, b);
+}
+
 /**
  * Verify an incoming request against the access key.
  *
+ * Four ways in, in the order they are checked:
+ *
+ *   loopback  a process on this machine already owns the same files
+ *   cookie    the durable form a paired browser carries
+ *   header    `X-DSH-Remote-Key`, used by the Cloudflare Worker in front of
+ *             the tunnel. The Worker cannot rely on `?k=`: the gateway answers
+ *             query-string keys with a 303 to strip the key out of the URL, and
+ *             a 303 rewrites a POST into a GET, which breaks every RPC call.
+ *   key       `?k=` from a URL, exchanged for a cookie on first use
+ *
  * @param {{headers: Record<string, unknown>, socket: {remoteAddress?: string}, url?: string}} request
  * @param {string} accessKey
- * @returns {{ok: boolean, via?: "loopback" | "cookie" | "key"}}
+ * @returns {{ok: boolean, via?: "loopback" | "cookie" | "header" | "key", expiresAt?: number}}
  */
 export function authorize(request, accessKey) {
   const remote = request.socket?.remoteAddress ?? "";
@@ -143,6 +173,11 @@ export function authorize(request, accessKey) {
   const fromLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
   if (fromLoopback && isLocalAuthority(host)) {
     return { ok: true, via: "loopback" };
+  }
+
+  const header = request.headers?.["x-dsh-remote-key"];
+  if (typeof header === "string" && header !== "" && equalsSecret(header, accessKey)) {
+    return { ok: true, via: "header" };
   }
 
   const raw = cookieValue(request.headers?.cookie, COOKIE);
@@ -161,19 +196,18 @@ export function authorize(request, accessKey) {
         const actual = Buffer.from(mac);
         const want = Buffer.from(expected);
         if (actual.byteLength === want.byteLength && timingSafeEqual(actual, want)) {
-          return { ok: true, via: "cookie" };
+          // The expiry is already inside the signed body, so reporting it costs
+          // nothing and lets the status panel say how long this device stays
+          // signed in without keeping a second copy anywhere.
+          return { ok: true, via: "cookie", expiresAt: decoded.expiresAt };
         }
       }
     }
   }
 
   const query = new URL(request.url ?? "/", "http://dsh-remote.invalid").searchParams.get("k");
-  if (typeof query === "string" && query !== "") {
-    const actual = Buffer.from(query);
-    const want = Buffer.from(accessKey);
-    if (actual.byteLength === want.byteLength && timingSafeEqual(actual, want)) {
-      return { ok: true, via: "key" };
-    }
+  if (typeof query === "string" && query !== "" && equalsSecret(query, accessKey)) {
+    return { ok: true, via: "key" };
   }
 
   return { ok: false };

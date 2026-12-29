@@ -149,14 +149,41 @@ function formatBytes(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+/**
+ * The document every page here is wrapped in.
+ *
+ * `plain` is for the screens that stand between a device and the GUI — unlock,
+ * sign-out, a fatal error. Those are not part of the shell and must not wear its
+ * topbar; they take the shared auth card from `remote-theme.css` instead, which
+ * is the same card the Cloudflare login and pairing pages use.
+ *
+ * `color-scheme: light dark` on purpose: these pages follow the operating
+ * system, exactly like dsh does in its own "system" theme.
+ */
 function page(options) {
+  if (options.plain === true) {
+    return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex, nofollow">
+<title>${escapeHtml(options.title)}</title>
+<link rel="stylesheet" href="/remote.css">
+</head>
+<body>
+${options.body}
+</body>
+</html>`;
+  }
+
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#0a0c10">
+<meta name="color-scheme" content="light dark">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="/remote.webmanifest">
@@ -412,33 +439,69 @@ export function renderLinkDone(input) {
   });
 }
 
-/** Pre-auth landing page: one button that plants the access cookie. */
+/** Pre-auth landing page: the shared auth card, one instruction, no shell. */
 export function renderUnlock(input) {
   return page({
+    plain: true,
     title: "dsh remote · 需要密钥",
-    heading: "dsh remote",
-    subheading: "需要访问密钥",
-    actions: "",
     body: `
-<div class="empty">
-  这个地址需要一个访问密钥。<b>最省事的办法是用手机相机扫二维码</b>——在电脑上的 dsh 里打开
-  <b>设置 → 远程访问</b>，那里每个地址旁边都有码，扫一下就直接进来了。
-</div>
-<div class="empty">
-  手上有密钥的话，在地址后面加一次 <code>?k=&lt;access-key&gt;</code> 也行。进来之后
-  这台手机就记住了，${input.days} 天不用再输。
-</div>
-<div class="footer">没装这个插件、没有这把密钥，任何人都进不来。</div>`,
+<div class="auth"><div class="auth-card">
+  <div class="auth-mark">dsh</div>
+  <h1>需要访问密钥</h1>
+  <p class="auth-sub">这个地址还需要一次配对才能打开。</p>
+  <p class="auth-hint">
+    <b>最省事的办法是用手机相机扫二维码</b>——在电脑上的 dsh 里打开
+    <b>设置 → 远程访问</b>，那里每个地址旁边都有码，扫一下就直接进来了。
+  </p>
+  <p class="auth-hint">
+    手上有密钥的话，在地址后面加一次 <code>?k=&lt;access-key&gt;</code> 也行。进来之后
+    这台手机就记住了，${Number(input.days) || 0} 天不用再输。
+  </p>
+  <p class="auth-note">没装这个插件、没有这把密钥，任何人都进不来。</p>
+</div></div>`,
+  });
+}
+
+/**
+ * The gateway's own sign-out page, shown on a GET.
+ *
+ * The ball posts, so this page exists for the request that has no button — a
+ * bookmark, a shell `curl`, a phone whose status panel is broken. It is the LAN
+ * and tunnel half only: over the Cloudflare Worker the session cookie belongs
+ * to the edge, which answers `/__logout` itself.
+ */
+export function renderSignOut(input) {
+  // The form posts back to the path that rendered it, so the alias the Worker
+  // uses (`/__logout`) confirms in place instead of hopping to the other name.
+  const action = typeof input.action === "string" && input.action.startsWith("/") ? input.action : "/remote/logout";
+  return page({
+    plain: true,
+    title: "dsh remote · 退出登录",
+    body: `
+<div class="auth"><div class="auth-card">
+  <div class="auth-mark">dsh</div>
+  <h1>退出登录</h1>
+  <p class="auth-sub">这台设备将忘记凭据，下次要重新扫码才能进来。</p>
+  <form method="post" action="${escapeHtml(action)}">
+    <button class="auth-btn" type="submit">退出登录</button>
+  </form>
+  <p class="auth-hint">本机的 127.0.0.1 不受影响——那条路径不需要密钥。</p>
+  <p class="auth-note">凭据是一个 ${Number(input.days) || 0} 天有效的签名 cookie，退出即清除它。</p>
+</div></div>`,
   });
 }
 
 /** Fatal startup error page. */
 export function renderFault(input) {
   return page({
+    plain: true,
     title: "dsh remote · error",
-    heading: "dsh remote",
-    subheading: "not connected",
-    actions: "",
-    body: `<div class="empty">${escapeHtml(input.message)}</div>`,
+    body: `
+<div class="auth"><div class="auth-card">
+  <div class="auth-mark">dsh</div>
+  <h1>没有连上</h1>
+  <p class="auth-sub">远端网关起不来，所以这一页没有内容可给。</p>
+  <p class="auth-hint"><code>${escapeHtml(input.message)}</code></p>
+</div></div>`,
   });
 }

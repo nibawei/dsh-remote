@@ -62,6 +62,16 @@ function defaults() {
       remotePort: 8787,
       password: "",
     },
+    // The Cloudflare Worker that fronts the tunnel. It serves the login page,
+    // and `registerSecret` is the shared secret its /__register endpoint
+    // checks when this plugin reports the current tunnel address.
+    worker: {
+      url: "",
+      registerSecret: "",
+    },
+    // Last address reported to the Worker, kept so the settings page can show
+    // whether the edge is currently pointing at a live tunnel.
+    workerOrigin: "",
   };
 }
 
@@ -78,6 +88,7 @@ export function readStore() {
     ...base,
     ...stored,
     relay: { ...base.relay, ...(stored.relay ?? {}) },
+    worker: { ...base.worker, ...(stored.worker ?? {}) },
   };
   if (typeof merged.accessKey !== "string" || merged.accessKey.length < 16) {
     merged.accessKey = base.accessKey;
@@ -106,6 +117,7 @@ export function writeStore(patch) {
     ...current,
     ...patch,
     relay: { ...current.relay, ...(patch.relay ?? {}) },
+    worker: { ...current.worker, ...(patch.worker ?? {}) },
   };
   mkdirSync(storeHome(), { recursive: true, mode: 0o700 });
   writeFileSync(storePath(), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });

@@ -18,6 +18,7 @@
  */
 
 import { createServer } from "node:http";
+import { createHash } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import { basename, extname } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
@@ -27,12 +28,16 @@ import { injectMobileShell } from "./src/inject.mjs";
 import { startTunnel } from "./src/tunnel.mjs";
 import { ensureCloudflared, startQuickTunnel } from "./src/cloudflare.mjs";
 import { readAuthSecret, signSessionCookie } from "./src/dsh.mjs";
-import { authorize, mintRemoteCookie, remoteCookieAttributes } from "./src/config.mjs";
+import { authorize, clearRemoteCookie, mintRemoteCookie, remoteCookieAttributes } from "./src/config.mjs";
+import { remoteStatus } from "./src/status.mjs";
 import { readStore, rotateAccessKey, writeStore } from "./src/store.mjs";
 import { ensureKeyLogin } from "./src/ssh-setup.mjs";
+import { computeShellVersion, fetchEdgeStatus, normalizeWorkerUrl, PAIR_SIGNAL, publishShellVersion, startLink, unpairEdge } from "./src/link.mjs";
 import { renderConfigPage } from "./src/config-page.mjs";
+import { createPairState } from "./src/pair-state.mjs";
+import { delayText } from "./src/backoff.mjs";
 import QRCode from "qrcode";
-import { renderUnlock } from "./src/ui.mjs";
+import { renderUnlock, renderSignOut } from "./src/ui.mjs";
 
 /** Stable Cordis plugin name. */
 export const name = "dsh-remote";
@@ -103,16 +108,60 @@ const ASSETS = new Map([
   ["/remote-icon-180.png", "remote-icon-180.png"],
   ["/remote-icon-192.png", "remote-icon-192.png"],
   ["/remote-icon-512.png", "remote-icon-512.png"],
+  // The pages this plugin renders itself — unlock, sign-out, the settings page —
+  // link these. Without the routes they fall through to dsh and 404, so a LAN
+  // visitor without a key used to get the unlock page as unstyled text.
+  ["/remote.css", "remote.css"],
+  ["/remote-theme.css", "remote-theme.css"],
+  ["/remote.js", "remote.js"],
 ]);
 
 const ASSET_TYPES = new Map([
   [".webmanifest", "application/manifest+json; charset=utf-8"],
   [".svg", "image/svg+xml; charset=utf-8"],
   [".png", "image/png"],
+  [".js", "text/javascript; charset=utf-8"],
+  [".css", "text/css; charset=utf-8"],
 ]);
 
 /** Read once per process: these ship with the plugin and never change while it runs. */
 const ASSET_CACHE = new Map();
+
+/**
+ * The pairing prompt script.
+ *
+ * A file of its own rather than an inline blob, because two tracks load it: the
+ * document this host serves, and the plugin's client bundle when it applies.
+ * Either can be the one that runs — a window can fetch its document before this
+ * plugin's HTML tap is registered at boot — and the script latches itself, so
+ * both loading it is harmless.
+ */
+const PROMPT_ROUTE = "/remote/pair-prompt.js";
+
+function servePromptScript(res) {
+  let body = ASSET_CACHE.get("pair-prompt.js");
+  if (body === undefined) {
+    try {
+      body = readFileSync(new URL("./public/pair-prompt.js", import.meta.url));
+    } catch {
+      body = null;
+    }
+    ASSET_CACHE.set("pair-prompt.js", body);
+  }
+  if (body === null) {
+    res.writeHead(404, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+    res.end("dsh-remote: pairing prompt missing\n");
+    return;
+  }
+  res.writeHead(200, {
+    // `no-store`, not `no-cache`: this file changes whenever the plugin does,
+    // and a browser that has nothing to revalidate against has no way to notice.
+    "cache-control": "no-store",
+    "content-type": "text/javascript; charset=utf-8",
+    "content-length": String(body.byteLength),
+  });
+  res.end(body);
+}
 
 function serveAsset(res, file) {
   let body = ASSET_CACHE.get(file);
@@ -176,6 +225,8 @@ export function apply(ctx) {
   /** @type {{stop: () => void} | undefined} */
   let publicTunnel;
   let tunnelGeneration = 0;
+  /** @type {{stop: () => void, isUp: () => boolean} | undefined} */
+  let link;
 
   /** The signing secret is durable; read it once per process, not per request. */
   let cachedSecret;
@@ -184,12 +235,34 @@ export function apply(ctx) {
     return cachedSecret;
   };
 
+  /**
+   * The edge's standing instruction, if any.
+   *
+   * A getter rather than a field so `status` stays one flat object that the
+   * settings snapshot and `/remote/healthz` can both spread, while the state
+   * machine below owns the identity stamp.
+   */
+  const pairState = createPairState();
+
   /** Live runtime state reported on the settings page. */
   const status = {
     gateway: "未启动",
     tunnel: "未启动",
     publicUrl: undefined,
     error: undefined,
+    // The outbound link to the Worker is the only public path now: nothing on
+    // this machine accepts an inbound connection any more.
+    worker: "未配置",
+    workerUrl: undefined,
+    link: "未启动",
+    linkDetail: undefined,
+    /** Whether the edge holds a key it will accept, as the edge last said. */
+    paired: false,
+    daysLeft: 0,
+    /** @type {{reason: "missing" | "expired", at: number} | undefined} */
+    get pair() {
+      return pairState.value ?? undefined;
+    },
   };
 
   /** The GUI port is only known after the web server binds. */
@@ -222,6 +295,8 @@ export function apply(ctx) {
         password: form.get("password"),
         sshPort: form.get("sshPort"),
         remotePort: form.get("remotePort"),
+        workerUrl: form.get("workerUrl"),
+        workerRegisterSecret: form.get("workerRegisterSecret"),
       });
     }
     let projects;
@@ -352,7 +427,21 @@ export function apply(ctx) {
       port: store.port,
       accessKey: store.accessKey,
       relay: { ...store.relay, password: store.relay.password === "" ? "" : "***" },
+      // Same masking rule as the SSH password: the secret never travels back
+      // to a browser, and an empty field on save means "keep the stored one".
+      worker: {
+        url: store.worker.url,
+        registerSecret: store.worker.registerSecret === "" ? "" : "***",
+      },
       status: { ...status },
+      /**
+       * The edge's standing instruction, or null.
+       *
+       * `status` already carries it, but as a nested optional that every reader
+       * would have to unwrap; the settings surface and the pairing dialog both
+       * want the plain answer.
+       */
+      pair: status.pair ?? null,
       lanUrls: lanUrls(),
       lanInterfaces: lanInterfaces(),
       autoSyncProjects: readStore().autoSyncProjects === true,
@@ -382,10 +471,21 @@ export function apply(ctx) {
     };
     const password = text(input.password);
     if (password !== "") relay.password = password;
-    const patch = { relay };
+
+    const worker = { ...store.worker };
+    if (input.workerUrl !== undefined) worker.url = normalizeWorkerUrl(input.workerUrl);
+    // The masked value never comes back from the browser as plaintext, so an
+    // empty field keeps whatever is on disk rather than clearing the secret.
+    const registerSecret = text(input.workerRegisterSecret);
+    if (registerSecret !== "" && registerSecret !== "***") worker.registerSecret = registerSecret;
+
+    const patch = { relay, worker };
     if (typeof input.autoSyncProjects === "boolean") patch.autoSyncProjects = input.autoSyncProjects;
     writeStore(patch);
     restartTunnel();
+    // The link is driven by the Worker settings alone, so re-dial whenever they
+    // change — a new URL or secret must not wait for the next process restart.
+    restartLink();
     return snapshot();
   }
 
@@ -459,6 +559,10 @@ export function apply(ctx) {
 
   async function apiConfig(req, res) {
     if (req.method === "GET") {
+      // Opening the settings page is someone waiting for an answer from the
+      // edge. Pull the next dial forward rather than letting a backoff keep
+      // them looking at "断开，重试中" for minutes.
+      wakeLink("settings page");
       json(res, 200, await withProjects(snapshot()));
       return;
     }
@@ -507,6 +611,14 @@ export function apply(ctx) {
     }
     rotateAccessKey();
     restartTunnel();
+    // The edge still holds the key we just replaced. Dropping it forces a
+    // re-pair instead of leaving the settings page reporting a key that no
+    // longer matches anything here.
+    const store = readStore();
+    const dropped = await unpairEdge({ workerUrl: store.worker.url, registerSecret: store.worker.registerSecret });
+    // The next heartbeat would say the same thing, but the user just made this
+    // happen — waiting 30 s to admit it reads as the rotation having failed.
+    if (dropped.ok) notePairRequired("missing", true);
     json(res, 200, snapshot());
   }
 
@@ -514,9 +626,197 @@ export function apply(ctx) {
     () => ctx.webServer.register({ kind: "exact", path: "/remote/api/config", handler: apiConfig }),
     "dsh-remote: config api",
   );
+  /**
+   * The edge's own view of this gateway, for the settings surface.
+   *
+   * The plugin can only report whether *its* socket is up. The Worker answers a
+   * different question — has it heard a heartbeat recently — and the two can
+   * disagree in exactly the situations worth diagnosing. Reading it costs one
+   * request through Cloudflare, so it is fetched on demand rather than polled.
+   */
+  async function apiEdge(req, res) {
+    // The diagnostics panel is the one place a person goes to find out why the
+    // link is down, so it is also the right moment to retry rather than report.
+    wakeLink("edge diagnostics");
+    const store = readStore();
+    const edge = await fetchEdgeStatus({
+      workerUrl: store.worker.url,
+      registerSecret: store.worker.registerSecret,
+    });
+    json(res, 200, {
+      ...edge,
+      workerUrl: store.worker.url,
+      link: status.link,
+      linkDetail: status.linkDetail,
+      shell: status.shell,
+    });
+  }
+
   ctx.effect(
     () => ctx.webServer.register({ kind: "exact", path: "/remote/api/rotate", handler: apiRotate }),
     "dsh-remote: rotate api",
+  );
+
+  /**
+   * The one question the status ball on a phone asks.
+   *
+   * Registered on both listeners, like the pairing endpoints: the ball is
+   * mounted on any page that did not come from loopback, and only the listener
+   * that answered can see which socket the request arrived on — see
+   * `src/status.mjs`.
+   *
+   * Cheap by design: everything it reports is already in memory or inside the
+   * cookie this request carried, so opening the panel costs one relayed request
+   * and no storage operation. Opening it is also a person asking "is the link
+   * back?", which is why this nudges the supervisors.
+   */
+  async function apiStatus(req, res) {
+    if (req.method !== "GET") {
+      json(res, 405, { error: "method not allowed" });
+      return;
+    }
+    // Tapping the ball is someone asking whether the link is back. One dial,
+    // rate-limited inside the supervisor, is cheaper than the wrong answer.
+    wakeLink("status request");
+    const store = readStore();
+    const decision = authorize(req, store.accessKey);
+    json(res, 200, remoteStatus({
+      request: req,
+      store,
+      runtime: status,
+      via: decision.via,
+      expiresAt: decision.expiresAt,
+      online: link?.isUp() === true,
+    }));
+  }
+
+  /**
+   * Sign this device out of the gateway's own cookie.
+   *
+   * The LAN and tunnel half of signing out. Through the Cloudflare Worker the
+   * session belongs to the edge, which answers `/__logout` itself before a
+   * request can reach this listener.
+   *
+   * Both paths are registered deliberately. The ball posts to `/__logout`
+   * everywhere — one destination that the edge handles natively and this
+   * listener answers as an alias — because a button that has to know which gate
+   * it is behind is a button that quietly does nothing when it guesses wrong.
+   *
+   * POST only: a GET that cleared the cookie would be a CSRF target, since any
+   * page could sign the user out with an `<img>` tag. GET shows one button
+   * instead, which is still reachable from a phone with no dev tools.
+   */
+  function signOut(req, res) {
+    if (req.method === "POST") {
+      res.writeHead(303, {
+        location: "/",
+        "set-cookie": clearRemoteCookie(),
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+      });
+      res.end();
+      return;
+    }
+    html(res, 200, renderSignOut({
+      days: readStore().cookieDays,
+      action: String(req.url ?? "/remote/logout").split("?")[0],
+    }));
+  }
+
+  ctx.effect(
+    () => ctx.webServer.register({ kind: "exact", path: "/remote/api/status", handler: apiStatus }),
+    "dsh-remote: status api",
+  );
+  for (const route of ["/remote/logout", "/__logout"]) {
+    ctx.effect(
+      () => ctx.webServer.register({ kind: "exact", path: route, handler: signOut }),
+      `dsh-remote: sign out ${route}`,
+    );
+  }
+  /**
+   * Pair this gateway with the edge using the six-digit code shown there.
+   *
+   * The access key leaving this process is sealed under that code, so even this
+   * side never puts the secret on the wire in the clear.
+   */
+  async function apiPair(req, res) {
+    if (req.method !== "POST") {
+      json(res, 405, { error: "method not allowed" });
+      return;
+    }
+    let body;
+    try {
+      body = JSON.parse(await readFormBody(req));
+    } catch {
+      json(res, 400, { error: "body must be JSON" });
+      return;
+    }
+    const code = String(body.code ?? "").replace(/\D/gu, "").slice(0, 6);
+    if (code.length !== 6) {
+      json(res, 400, { ok: false, reason: "bad-code", error: "配对码是站点的 6 位数字" });
+      return;
+    }
+    if (link === undefined || link.isUp() !== true) {
+      json(res, 409, { ok: false, reason: "link-down", error: "链路还没连上远端，稍等再试" });
+      return;
+    }
+
+    const result = await link.pair(code, readStore().accessKey);
+    if (result.ok) {
+      status.paired = true;
+      status.daysLeft = Math.max(0, Math.ceil(((result.expiresAt ?? 0) - Date.now()) / 86_400_000));
+      // The instruction that produced this dialog is now satisfied. Clearing it
+      // here rather than waiting for the next beat is what closes the dialog
+      // the moment the edge accepts the code.
+      clearPairRequired();
+      log(`paired with the edge; key valid for ${status.daysLeft} days`);
+    } else {
+      log(`pairing failed: ${result.reason}`);
+    }
+    json(res, result.ok ? 200 : 400, result);
+  }
+
+  /**
+   * The one question the pairing watcher in the GUI asks.
+   *
+   * Deliberately separate from `/remote/api/config`, which walks the project
+   * registry: this is polled from every open GUI, so it must stay tiny. It is
+   * also the only place that answers "may this window prompt?" — the code is
+   * displayed on the phone it would be typed from, so only the machine itself
+   * gets the dialog. Everywhere else the same state still shows in the settings
+   * section, where it can be read without being interrupted.
+   * The prompt itself is rationed inside `pairState.answer`, not here: the
+   * instruction comes from the far end, so the far end must not get to decide
+   * how often it may raise a dialog on this machine. It is also charged to the
+   * machine rather than to a browser tab, so reloading cannot buy a fresh
+   * allowance.
+   */
+  async function apiPairState(req, res) {
+    const store = readStore();
+    const local = authorize(req, store.accessKey).via === "loopback";
+    // `?peek=1` answers the same question without taking the prompt, so a
+    // diagnostic can report readiness without swallowing the one hand-out the
+    // instruction gets.
+    const peek = new URL(req.url ?? "/", "http://dsh-remote.invalid").searchParams.get("peek") === "1";
+    json(res, 200, {
+      ...pairState.answer({ local, peek }),
+      link: status.link,
+      paired: status.paired === true,
+      daysLeft: status.daysLeft ?? 0,
+    });
+  }
+
+  ctx.effect(
+    () => ctx.webServer.register({ kind: "exact", path: "/remote/api/pair", handler: apiPair }),
+    "dsh-remote: pair api",
+  );
+  ctx.effect(
+    () => ctx.webServer.register({ kind: "exact", path: "/remote/api/pair-state", handler: apiPairState }),
+    "dsh-remote: pair state api",
+  );
+  ctx.effect(
+    () => ctx.webServer.register({ kind: "exact", path: "/remote/api/edge", handler: apiEdge }),
+    "dsh-remote: edge status api",
   );
   ctx.effect(
     () => ctx.webServer.register({ kind: "exact", path: "/remote/api/sync", handler: apiSync }),
@@ -525,6 +825,12 @@ export function apply(ctx) {
   ctx.effect(
     () => ctx.webServer.register({ kind: "exact", path: "/remote/api/qr", handler: apiQr }),
     "dsh-remote: qr api",
+  );
+  // The prompt script: one file, loaded by the document the host serves and by
+  // the plugin's client bundle when it applies.
+  ctx.effect(
+    () => ctx.webServer.register({ kind: "exact", path: PROMPT_ROUTE, handler: (req, res) => servePromptScript(res) }),
+    "dsh-remote: pairing prompt script",
   );
 
   // The manifest and icons the PWA metadata points at. Without these routes the
@@ -559,6 +865,12 @@ export function apply(ctx) {
         return;
       }
 
+      // Anyone who got this far is either on this machine's LAN or arrived
+      // through a tunnel that is already working. A phone opening the page is
+      // the strongest "someone wants in" signal there is, so it is also the
+      // best moment to stop waiting out a backoff. The supervisor throttles it.
+      wakeLink("gateway request");
+
       if (decision.via === "key") {
         res.writeHead(303, {
           location: path + url.search.replace(/[?&]k=[^&]*/u, "").replace(/^&/u, "?"),
@@ -586,8 +898,34 @@ export function apply(ctx) {
         await apiSync(req, res);
         return;
       }
+      // Pairing is offered on this listener too: a LAN browser is the same
+      // person at the same machine, and without these the settings section
+      // reached over the LAN would show a button that only 404s.
+      if (path === "/remote/api/pair") {
+        await apiPair(req, res);
+        return;
+      }
+      if (path === "/remote/api/pair-state") {
+        await apiPairState(req, res);
+        return;
+      }
       if (path === "/remote/api/qr") {
         await apiQr(req, res);
+        return;
+      }
+      // The status ball's two endpoints. Both are authorised above, so a phone
+      // that already got in can read its own state and leave; anything else
+      // still hits the unlock page.
+      if (path === "/remote/api/status") {
+        await apiStatus(req, res);
+        return;
+      }
+      if (path === "/remote/logout" || path === "/__logout") {
+        signOut(req, res);
+        return;
+      }
+      if (path === PROMPT_ROUTE) {
+        servePromptScript(res);
         return;
       }
       if (ASSETS.has(path)) {
@@ -648,6 +986,11 @@ export function apply(ctx) {
       log(`  phone: http://${iface.address}:${store0.port}/?k=${readStore().accessKey} (${iface.name})`);
     }
     restartTunnel();
+    // The listener is bound, so the link can now hand relayed requests to it.
+    restartLink();
+    // Publish what the edge should cache for the shell. Done here, not on the
+    // request path, so it costs one request per start rather than one per asset.
+    void publishShell();
 
     // Opt-in upkeep: a project added since the last run shows up without the
     // user remembering to press the button. A failure here is logged and
@@ -670,12 +1013,207 @@ export function apply(ctx) {
   });
 
   ctx.effect(() => () => {
+    link?.stop();
     tunnel?.stop();
     publicTunnel?.stop();
     server.close();
   }, "dsh-remote: listener");
 
-  // ── the outbound relay ────────────────────────────────────────────────────
+  // ── the outbound link ─────────────────────────────────────────────────────
+
+  /**
+   * Dial out to the Worker and keep the link up.
+   *
+   * This replaces the tunnel entirely. Nothing here accepts an inbound
+   * connection: the Worker relays phone requests down this socket, and the
+   * requests are handed to our own listener on loopback — the same path a LAN
+   * browser takes, so there is one proxy implementation rather than two.
+   *
+   * The heartbeat is 30 s and carries the interaction signals back, so the
+   * gateway never has to poll for anything separately. The Worker treats five
+   * minutes of silence as offline.
+   */
+  /**
+   * Push the shell version the edge should serve from cache.
+   *
+   * The shell is immutable for a given version, so the edge can hand it out
+   * indefinitely and no asset request has to wake the relay. Rotating the
+   * version — on start-up, after a reconnect, and at shutdown — is the only
+   * thing that needs to reach the edge.
+   *
+   * The version is derived from the asset URLs dsh serves, so an upgrade of
+   * dsh itself also rotates it; a stale HTML referencing deleted bundles would
+   * otherwise be served forever.
+   */
+  /**
+   * A stamp for this plugin's own client half.
+   *
+   * The edge caches the shell — including the HTML this plugin injects — under
+   * a version derived from dsh's own asset names. A plugin update changes none
+   * of those names, so a phone would keep the cached shell indefinitely and the
+   * new settings page would never reach it. Feeding our own client files into
+   * the same version rotates that cache exactly when a dsh upgrade would.
+   */
+  function ownClientStamp() {
+    const hash = createHash("sha256");
+    for (const file of ["client.js", "public/remote-mobile.js", "public/remote-mobile.css"]) {
+      try {
+        hash.update(readFileSync(new URL(`./${file}`, import.meta.url)));
+      } catch {
+        // A missing file must not stop the shell from being published.
+        hash.update(file);
+      }
+    }
+    return hash.digest("hex").slice(0, 12);
+  }
+
+  async function publishShell() {
+    const store = readStore();
+    if (store.worker.url === "" || store.worker.registerSecret === "") return;
+    const version = await computeShellVersion(store.port, ownClientStamp());
+    if (version === "") return;
+    const result = await publishShellVersion({
+      workerUrl: store.worker.url,
+      registerSecret: store.worker.registerSecret,
+      version,
+    });
+    status.shell = result.ok ? `已推送 ${version}` : `推送失败：${result.detail}`;
+    log(`shell version ${version}${result.ok ? " pushed" : ` failed: ${result.detail}`}`);
+  }
+
+  /** The GUI's pairing state machine. */
+  function notePairRequired(reason, force = false) {
+    // Idempotent on purpose: the edge repeats the instruction on every beat,
+    // and keeping `at` stable is what stops a dismissed dialog reappearing.
+    if (pairState.note(reason, force)) log(`edge asks for pairing (${reason})`);
+  }
+
+  function clearPairRequired() {
+    if (pairState.clear()) log("edge reports a usable access key again");
+  }
+
+  /**
+   * Pull the next redial forward, because someone is waiting for it.
+   *
+   * Both supervisors back off — five seconds, ten, twenty … capped at five
+   * minutes — so a link that has been unreachable for an hour costs one dial
+   * every five minutes instead of 720. That is right for a machine nobody is
+   * standing at, and wrong for one where a person has just opened the settings
+   * page, tapped the status ball on a phone, or shown up on the LAN listener:
+   * they are asking "is it back?" and an invisible five-minute timer is not an
+   * answer. The supervisors rate-limit their own nudges, so a page that polls
+   * while open cannot turn this back into the five-second schedule the backoff
+   * replaced.
+   *
+   * @param {string} source - where the interest came from, for the log.
+   */
+  function wakeLink(source) {
+    if (link?.nudge() === true) log(`link retry pulled forward (${source})`);
+    if (tunnel?.nudge() === true) log(`ssh tunnel retry pulled forward (${source})`);
+    if (publicTunnel?.nudge() === true) log(`public tunnel retry pulled forward (${source})`);
+  }
+
+  function restartLink() {
+    link?.stop();
+    link = undefined;
+
+    const store = readStore();
+    status.workerUrl = store.worker.url === "" ? undefined : store.worker.url;
+
+    if (store.worker.url === "" || store.worker.registerSecret === "") {
+      status.worker = "未配置";
+      status.link = "关闭";
+      status.linkDetail = undefined;
+      // No Worker means no edge to pair with, so any outstanding prompt is
+      // about a deployment that no longer applies.
+      pairState.clear();
+      status.paired = false;
+      status.daysLeft = 0;
+      return;
+    }
+
+    status.worker = store.worker.url;
+    status.link = "拨号中";
+    status.linkDetail = undefined;
+
+    link = startLink({
+      workerUrl: store.worker.url,
+      registerSecret: store.worker.registerSecret,
+      accessKey: store.accessKey,
+      localPort: () => readStore().port,
+      heartbeatMs: 30_000,
+      onStatus: (event) => {
+        if (event.kind === "up") {
+          status.link = "已连接";
+          status.linkDetail = undefined;
+          // The greeting states whether the edge still holds a usable key, so
+          // this is the edge's answer rather than a local guess. An edge that
+          // says nothing is not the same as one that says "no key".
+          if (typeof event.paired === "boolean") {
+            status.paired = event.paired;
+            status.daysLeft = event.daysLeft ?? 0;
+            if (event.paired === true) {
+              clearPairRequired();
+            } else {
+              // A connection that comes up against an edge with no usable key is
+              // the prompt's cue, and `force` makes it a new instruction even
+              // when the reason has not changed: this is the remote reporting on
+              // the link it just accepted, which is exactly what the dialog
+              // exists to answer. The two-per-ten-minutes cap is what stops a
+              // flapping link from turning that into a blinking window.
+              const signal = (Array.isArray(event.signals) ? event.signals : [])
+                .find((item) => item !== null && typeof item === "object" && item.kind === PAIR_SIGNAL);
+              notePairRequired(signal?.reason === "expired" ? "expired" : "missing", true);
+            }
+          }
+          // Re-assert the shell version after a reconnect: the edge may have
+          // moved, or the previous push may have landed while we were down.
+          void publishShell();
+        } else if (event.kind === "dialing") {
+          status.link = "拨号中";
+        } else if (event.kind === "retrying" || event.kind === "dropped") {
+          status.link = "断开，重试中";
+          // The reason alone ("link closed") says nothing about whether waiting
+          // is worth it. The supervisor's own next attempt is the honest answer,
+          // and it grows: 5 秒, 10 秒, … 5 分钟.
+          const wait = delayText(event.retryInMs);
+          status.linkDetail = wait === undefined ? event.detail : `${event.detail} · ${wait}后重试`;
+        }
+      },
+      onSignal: (signal) => {
+        // The only instruction the edge issues: its key is gone, so this
+        // machine must pair again. Everything here is idempotent — the edge
+        // repeats it on every beat until it is satisfied.
+        if (signal.kind !== PAIR_SIGNAL) {
+          log(`link signal: ${JSON.stringify(signal)}`);
+          return;
+        }
+        notePairRequired(signal.reason === "expired" ? "expired" : "missing");
+      },
+      onBeat: (beat) => {
+        // Every beat carries the edge's own key status, and a beat with no
+        // instruction is how it says "all good". That is also the only way this
+        // side learns that a pairing done elsewhere — another machine, a curl
+        // call, a rebuilt edge — has succeeded.
+        if (typeof beat.paired !== "boolean") return;
+        status.paired = beat.paired;
+        status.daysLeft = beat.daysLeft ?? 0;
+        if (beat.paired === true) {
+          clearPairRequired();
+          return;
+        }
+        // The status says the key is dead but the instruction is missing: an
+        // older edge, which reports the state but never learned to signal it.
+        // Same answer as a new one gives — and, because a repeated reason is
+        // not a new instruction, this costs nothing on the beats that follow.
+        const signalled = (Array.isArray(beat.signals) ? beat.signals : [])
+          .some((item) => item !== null && typeof item === "object" && item.kind === PAIR_SIGNAL);
+        if (!signalled) notePairRequired("missing");
+      },
+      log,
+    });
+  }
+
   function restartTunnel() {
     const generation = ++tunnelGeneration;
     tunnel?.stop();
@@ -700,6 +1238,9 @@ export function apply(ctx) {
               status.error = undefined;
               status.publicUrl = url;
               log(`public: ${url}/?k=${readStore().accessKey}`);
+              // The Worker is the address a phone actually opens now, so the
+              // edge has to learn the new hostname before it is advertised.
+              publishOrigin(url, generation);
             },
             onStatus: (event) => {
               if (generation !== tunnelGeneration) return;
